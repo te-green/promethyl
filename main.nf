@@ -2,9 +2,14 @@
 /*
  * promethyl cohort pipeline
  *
- * Phase 1 (METHBAT, parallel per sample): MethBat pileup + island aggregation.
- * Phase 2 (COHORT, single process):       cross-sample outlier analysis.
- * Phase 3 (REPORT, single process):       render cohort TSV as HTML report.
+ * Phase 1a (PILEUP,  parallel per sample): MethBat pileup. Depends only on the BAM, so changing the
+ *                                          annotation / DMR set / thresholds never invalidates it.
+ *                                          Skipped for any sample whose <id>.5mC.bed.gz is already in
+ *                                          --pileup_dir (e.g. an earlier run's results/methbat).
+ * Phase 1b (ISLANDS, parallel per sample): aggregate the pileup to CpG islands (cheap; reruns when the
+ *                                          annotation changes).
+ * Phase 2  (COHORT, single process):       cross-sample outlier analysis.
+ * Phase 3  (REPORT, single process):       render cohort TSV as HTML report.
  */
 
 nextflow.enable.dsl = 2
@@ -14,6 +19,11 @@ params.samples = null
 // z_threshold, dmr_bed, min_cpg_sites, panelapp_cache
 params.outdir  = "results"
 params.threads = 4
+
+// Optional: directory holding existing MethBat pileups named <sample_id>.5mC.bed.gz (e.g. the
+// results/methbat folder of an earlier run, which publishDir copied out of the old work dir).
+// Samples found there skip the pileup step; the rest are piled up as normal.
+params.pileup_dir = null
 
 if (!params.samples) { error "Provide --samples cohort.yaml" }
 
@@ -27,7 +37,11 @@ def findBamIndex(bamPath) {
     found ?: error("No BAM index (.bai/.csi) found for ${bamPath} -- run `samtools index ${bamPath}`")
 }
 
-process METHBAT {
+def existingPileup(sampleId) {
+    params.pileup_dir ? file("${params.pileup_dir}/${sampleId}.5mC.bed.gz") : null
+}
+
+process PILEUP {
     tag "$sample_id"
 
     publishDir "${params.outdir}/methbat",
@@ -38,16 +52,35 @@ process METHBAT {
 
     input:
     tuple val(sample_id), path(bam), path(bam_index)
+    val pileup_min_cov
+
+    output:
+    tuple val(sample_id), path("${sample_id}.5mC.bed.gz"), emit: pileup
+    path "*.5mC.bed.gz.tbi"
+    path "*.summary.json"
+
+    // Reuses run_pbcpg.ensure_methbat_output() so the methbat command line stays defined in one place.
+    script:
+    """
+    python3 -c "from pathlib import Path; from run_pbcpg import ensure_methbat_output as ensure; r = ensure('${sample_id}', Path('${bam}'), Path('.'), threads=${task.cpus}, min_coverage=${pileup_min_cov}, min_hap_coverage=5); raise SystemExit(0 if r else 1)"
+    """
+}
+
+
+process ISLANDS {
+    tag "$sample_id"
+
+    input:
+    tuple val(sample_id), path(bam), path(bam_index), path(pileup)
     path annotation
     path dmr_bed
     val min_coverage
 
     output:
     tuple val(sample_id), path("${sample_id}.islands.tsv"), emit: islands
-    path "*.5mC.bed.gz"
-    path "*.5mC.bed.gz.tbi"
-    path "*.summary.json"
 
+    // run_sample.py skips methbat when <id>.5mC.bed.gz already exists in --methbat-dir (here the
+    // task dir, where the staged pileup sits), so this only does the island aggregation.
     script:
     """
     run_sample.py \
@@ -56,7 +89,6 @@ process METHBAT {
         --methbat-dir . \
         --annotation ${annotation} \
         --output ${sample_id}.islands.tsv \
-        --threads ${task.cpus} \
         --min-coverage ${min_coverage} \
         ${dmr_bed.name != 'NO_DMR' ? "--dmr-bed ${dmr_bed}" : ""}
     """
@@ -162,14 +194,26 @@ workflow {
             tuple(s.id, file(s.bam), findBamIndex(s.bam))
         }
 
-    METHBAT(
-        samples_ch,
+    // methbat's own --min-coverage is min(min_coverage, 5), so raising min_coverage above 5 doesn't
+    // change the pileup (and, passed this way, doesn't invalidate its -resume cache either).
+    pileup_min_cov = Math.min(min_coverage as int, 5)
+
+    have_pileup = samples_ch
+        .filter { id, bam, idx -> existingPileup(id)?.exists() }
+        .map    { id, bam, idx -> tuple(id, existingPileup(id)) }
+    need_pileup = samples_ch
+        .filter { id, bam, idx -> !(existingPileup(id)?.exists()) }
+
+    PILEUP(need_pileup, pileup_min_cov)
+
+    ISLANDS(
+        samples_ch.join(have_pileup.mix(PILEUP.out.pileup)),
         annotation,
         dmr_bed,
         min_coverage
     )
 
-    sample_args = METHBAT.out.islands
+    sample_args = ISLANDS.out.islands
         .map { id, tsv -> "${id}=${tsv}" }
         .collect()
 
