@@ -4,12 +4,15 @@
  *
  * Phase 1a (PILEUP,  parallel per sample): MethBat pileup. Depends only on the BAM, so changing the
  *                                          annotation / DMR set / thresholds never invalidates it.
- *                                          Skipped for any sample whose <id>.5mC.bed.gz is already in
- *                                          --pileup_dir (e.g. an earlier run's results/methbat).
+ *                                          Pileups are kept in ONE directory (--pileup_dir) shared by
+ *                                          every run: samples already there (and not older than their
+ *                                          BAM) are skipped, new ones are computed and published there.
  * Phase 1b (ISLANDS, parallel per sample): aggregate the pileup to CpG islands (cheap; reruns when the
  *                                          annotation changes).
  * Phase 2  (COHORT, single process):       cross-sample outlier analysis.
- * Phase 3  (REPORT, single process):       render cohort TSV as HTML report.
+ * Phase 3  (REPORT, single process):       render cohort TSV as a self-contained HTML report
+ *                                          (jQuery/DataTables inlined from src/vendor/). Optionally also
+ *                                          copied to a fixed --report_dir so its link never changes.
  */
 
 nextflow.enable.dsl = 2
@@ -20,14 +23,20 @@ params.samples = null
 params.outdir  = "results"
 params.threads = 4
 
-// Optional: directory holding existing MethBat pileups named <sample_id>.5mC.bed.gz (e.g. the
-// results/methbat folder of an earlier run, which publishDir copied out of the old work dir).
-// Samples found there skip the pileup step; the rest are piled up as normal.
-params.pileup_dir = null
+// Central store for MethBat pileups (<sample_id>.5mC.bed.gz + .tbi), shared by all runs. PILEUP
+// publishes new pileups here and any sample already present is reused instead of recomputed (unless
+// its BAM is newer than the pileup -- then it is redone and overwritten). Point every run at the same
+// place with --pileup_dir, or set PROMETHYL_PILEUP_DIR once (e.g. next to PROMETHYL_HOME).
+// Default (neither set): <outdir>/methbat, i.e. one store per run directory.
+params.pileup_dir = System.getenv('PROMETHYL_PILEUP_DIR') ?: "${params.outdir}/methbat"
+
+// Optional: a fixed directory that always holds the latest report.html (overwritten every run), so one
+// static link / path can be shared. Unset = report.html only goes to <outdir>.
+params.report_dir = null
 
 if (!params.samples) { error "Provide --samples cohort.yaml" }
 
-// modkit pileup requires the BAM to already be indexed. Nextflow only stages files
+// methbat pileup requires the BAM to already be indexed. Nextflow only stages files
 // declared as process inputs into the task work dir, so the .bai/.csi sitting next
 // to the BAM on the shared filesystem must be located and passed through explicitly.
 def findBamIndex(bamPath) {
@@ -37,14 +46,17 @@ def findBamIndex(bamPath) {
     found ?: error("No BAM index (.bai/.csi) found for ${bamPath} -- run `samtools index ${bamPath}`")
 }
 
-def existingPileup(sampleId) {
-    params.pileup_dir ? file("${params.pileup_dir}/${sampleId}.5mC.bed.gz") : null
+// The stored pileup for a sample, or null if it has to be (re)computed: missing, empty, or older
+// than the BAM (e.g. the sample was re-sequenced / re-aligned under the same ID).
+def existingPileup(sampleId, bamPath) {
+    def p = file("${params.pileup_dir}/${sampleId}.5mC.bed.gz")
+    (p.exists() && p.size() > 0 && p.lastModified() >= bamPath.lastModified()) ? p : null
 }
 
 process PILEUP {
     tag "$sample_id"
 
-    publishDir "${params.outdir}/methbat",
+    publishDir params.pileup_dir,
         mode: 'copy',
         pattern: "*.5mC.bed.gz*"
 
@@ -128,6 +140,9 @@ process COHORT {
 
 process REPORT {
     publishDir params.outdir, mode: 'copy'
+    // Stable location for the latest report: overwritten each run; only when --report_dir is set.
+    publishDir params.report_dir ?: params.outdir, mode: 'copy', pattern: 'report.html',
+        enabled: params.report_dir as boolean
 
     input:
     path cohort_tsv
@@ -135,6 +150,7 @@ process REPORT {
     val has_panelapp_cache
     path report_script
     path panelapp_script
+    path vendor_dir   // src/vendor: jQuery + DataTables inlined into report.html (staged as ./vendor)
 
     output:
     path "report.html"
@@ -199,10 +215,10 @@ workflow {
     pileup_min_cov = Math.min(min_coverage as int, 5)
 
     have_pileup = samples_ch
-        .filter { id, bam, idx -> existingPileup(id)?.exists() }
-        .map    { id, bam, idx -> tuple(id, existingPileup(id)) }
+        .filter { id, bam, idx -> existingPileup(id, bam) != null }
+        .map    { id, bam, idx -> tuple(id, existingPileup(id, bam)) }
     need_pileup = samples_ch
-        .filter { id, bam, idx -> !(existingPileup(id)?.exists()) }
+        .filter { id, bam, idx -> existingPileup(id, bam) == null }
 
     PILEUP(need_pileup, pileup_min_cov)
 
@@ -242,7 +258,8 @@ workflow {
         panelapp_cache,
         has_panelapp_cache,
         file("${projectDir}/src/generate_report.py"),
-        file("${projectDir}/src/panelapp.py")
+        file("${projectDir}/src/panelapp.py"),
+        file("${projectDir}/src/vendor")
     )
 }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 generate_report.py - Render a cohort outlier TSV (run_cohort.py output) as a
-single self-contained, sortable/searchable/filterable HTML report, with each
+single self-contained (jQuery/DataTables inlined from src/vendor/, no CDN),
+sortable/searchable/filterable HTML report, with each
 gene tagged by its best PanelApp confidence level (Green/Amber/Red).
 
 The report has three tabs: Results, Run configuration (cohort YAML + run info),
@@ -23,6 +24,35 @@ from jinja2 import Template
 from panelapp import annotate_genes, CONFIDENCE_RANK
 
 TAG_CLASS = {"Green": "tag-green", "Amber": "tag-amber", "Red": "tag-red", "Unknown": "tag-unknown"}
+
+# Third-party front-end assets (jQuery + DataTables), inlined into the report so it is one
+# self-contained file: no CDN requests, works offline and on networks that block public CDNs.
+# Files live in src/vendor/ (versions, licences and upgrade notes in vendor/NOTICE.md).
+VENDOR_FILES = {
+    "jquery_js":      "jquery-3.7.1.min.js",
+    "datatables_js":  "jquery.dataTables-1.13.8.min.js",
+    "datatables_css": "jquery.dataTables-1.13.8.min.css",
+}
+
+
+def load_vendor_assets() -> dict:
+    """Read the bundled jQuery/DataTables files, keyed by the template variable names above.
+
+    Looks next to this script (resolving symlinks, so it works when Nextflow stages the script
+    into a task dir as a symlink), then next to the script as invoked, then ./vendor (for when
+    the script is staged as a copy alongside a staged vendor/ directory). Fails loudly rather
+    than silently producing a report that needs a CDN.
+    """
+    here = Path(__file__)
+    candidates = [here.resolve().parent / "vendor", here.parent / "vendor", Path.cwd() / "vendor"]
+    for d in candidates:
+        if all((d / f).is_file() for f in VENDOR_FILES.values()):
+            return {key: (d / f).read_text(encoding="utf-8") for key, f in VENDOR_FILES.items()}
+    sys.exit(
+        "generate_report.py: bundled jQuery/DataTables files not found (need "
+        + ", ".join(VENDOR_FILES.values()) + ").\nLooked in: "
+        + ", ".join(str(d) for d in candidates)
+    )
 
 # Displayed with reduced-precision formatting + a narrow right-aligned cell, full
 # precision kept in the cell's title= tooltip. pval/padj use significant-figure
@@ -90,7 +120,9 @@ TEMPLATE = Template(r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <title>{{ title }}</title>
-<link rel="stylesheet" href="https://cdn.datatables.net/1.13.8/css/jquery.dataTables.min.css">
+<style>
+{{ datatables_css }}
+</style>
 <style>
   body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; margin: 24px; color: #1a1a1a; }
   h1 { font-size: 20px; margin-bottom: 4px; }
@@ -269,8 +301,12 @@ TEMPLATE = Template(r"""<!doctype html>
   </table>
 </div>
 
-<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
-<script src="https://cdn.datatables.net/1.13.8/js/jquery.dataTables.min.js"></script>
+<script>
+{{ jquery_js }}
+</script>
+<script>
+{{ datatables_js }}
+</script>
 <script>
 $(document).ready(function () {
   // scrollX/scrollY (DataTables' native scroll handling, header pinned via its
@@ -599,8 +635,9 @@ def main():
         config_text=config_text,
         config_path=config_path,
         column_docs=column_docs,
+        **load_vendor_assets(),
     )
-    Path(args.output).write_text(html)
+    Path(args.output).write_text(html, encoding="utf-8")
     print(f"✓ Report written -> {args.output}")
 
 
